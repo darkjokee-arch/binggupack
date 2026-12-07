@@ -43,6 +43,36 @@ def stage_batch_anchor(buffer_items, path=None, session_id=None):
                               explicit=True, session_id=session_id)
 
 
+def append_extra_items(buffer_items, extras):
+    """capture 가 놓친 owner 발화(extras)를 마무리 목록 뒤에 이어 붙인다(번호 연속 · 원문 그대로).
+
+    왜(B-14 · 2026-08-30): 사장님이 고른 발화가 capture 선별에서 빠지면 save-batch 목록에 없어
+    pair 로 따로 저장해야 했다. 그런데 pair 미리보기와 마무리 preview 가 앵커 한 칸
+    (last_preview_candidates.json)을 서로 덮어, 사장님 도장이 다른 목록 번호에 묶이고 pair 는
+    G4_no_auto 로 막혔다. 한 목록·한 앵커·한 번호축으로 합쳐 그 경합을 없앤다.
+    승인 경계 불변: 추가분도 사장님이 이 목록을 보고 친 SAVE n 앵커(gate_human_for_ref)로만
+    저장된다. buffer_id 가 없어 버퍼 상태 전이·원장 대조(stale) 대상이 아니다."""
+    out = list(buffer_items or [])
+    base = max([it.get("idx") or 0 for it in out] or [0])
+    for i, txt in enumerate(extras or [], 1):
+        out.append({"idx": base + i, "text": txt, "extra": True})
+    return out
+
+
+def extras_without_candidates(extras):
+    """저장할 문장이 0건인 추가 발화의 순번(1-based) — 빈 입력·시크릿/PII 등 안전 게이트 제외분.
+    preview 에서 미리 막지 않으면 SAVE 해도 조용히 0건이 된다."""
+    from openbinggu_conversation_capture_preview import capture_preview
+    bad = []
+    for i, txt in enumerate(extras or [], 1):
+        pv = capture_preview(txt or "", explicit=True)
+        n = len(pv.get("candidates") or []) + sum(
+            1 for x in (pv.get("long_candidates") or []) if not x.get("blob_suspect"))
+        if not n:
+            bad.append(i)
+    return bad
+
+
 def render_batch_preview(buffer_items):
     """배치 저장 preview(결정적 마크다운 · 저장 0). 각 candidate 번호 + 원문 발췌 표."""
     lines = ["# 세션 마무리 배치 저장 preview (candidate · 저장 0 · 사람이 SAVE)",
@@ -53,6 +83,8 @@ def render_batch_preview(buffer_items):
         if len(txt) > 90:
             # 표시만 줄인다(저장은 전문) — 실제 길이를 같이 적어 표시↔저장 괴리를 없앤다.
             txt = txt[:90] + "… (전문 %d자)" % len(raw)
+        if it.get("extra"):
+            txt += " [추가 · capture 밖]"   # 표시 전용 — 앵커 hash 는 원문만
         lines.append("| %s | %s |" % (it.get("idx"), txt))
     lines.append("")
     # SAVE 시 실제로 몇 문장이 저장되는지 사전 고지 — 장문 차선이 붙으면 건수가 늘 수 있다.
