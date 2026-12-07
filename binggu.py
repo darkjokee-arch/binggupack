@@ -1132,7 +1132,37 @@ def cmd_pair(a):
         tail = (" (%s 연결)" % r["relation"]) if r.get("paired") else " (owner 단독)"
         print("OK: 저장 %d건%s · pack=%s%s" % (r["saved"], tail, r.get("pack_id"), acc_note))
         return 0
-    return _show(r)
+    rc = _show(r)
+    if ctx.get("actor") != "human":
+        hint = _pair_block_hint(a.ledger, (_refs_combined or []) + (_refs or []))
+        if hint:
+            print(hint)
+    return rc
+
+
+def _pair_block_hint(ledger, refs):
+    """pair 가 사람 도장 없이 막혔을 때 원인 한 줄(표시 전용 · 승격/판정 0).
+
+    B-14(2026-08-30): 앵커는 한 칸(last_preview_candidates.json)이라 pair 미리보기 뒤에 마무리
+    preview(save-batch·마무리 hook)가 돌면 그쪽이 덮어쓴다. 사장님 '세이브 n' 은 덮어쓴 목록
+    번호로 기록되고 pair 는 자기 목록 ref 로 대조하니 G4_no_auto 로 막힌다 — 종전엔 사유가
+    안 보여 같은 명령을 세 번 재시도했다."""
+    import json as _json
+    anchor = os.path.join(os.path.dirname(os.path.abspath(ledger)), "last_preview_candidates.json")
+    try:
+        with open(anchor, "r", encoding="utf-8") as f:
+            cur = _json.load(f).get("pref")
+    except Exception:
+        cur = None
+    if cur and cur not in {p for p, _ in refs}:
+        return ("  ↳ 원인: 지금 저장 앵커가 이 pair 미리보기가 아닙니다 — 그 뒤 다른 미리보기(마무리 "
+                "save-batch 등)가 덮어써서 사장님 도장이 그 목록 번호로 기록됐습니다.\n"
+                "    마무리 저장이면 한 목록으로:  %s save-batch --extra \"<사장님 원문>\" → 도장 → "
+                "같은 --extra 로 --confirm \"SAVE n\"\n"
+                "    pair 로 저장하려면: 같은 pair 명령을 --confirm 없이 다시 띄우고 그 '도장' 줄 번호로 "
+                "도장받은 뒤 다시 실행." % HINT)
+    return ("  ↳ 원인: 이 pair 미리보기에 대한 사장님 도장 기록이 없습니다(미발화·번호 다름·1시간 지남). "
+            "미리보기의 '도장' 줄 번호 그대로 사장님이 입력해야 합니다.")
 
 
 def _anchor_session_id(anchor_path):
@@ -1154,10 +1184,21 @@ def cmd_save_batch(a):
     preview 를 보고 'SAVE 6,11,13' 한 번만 발화. 승인 경계: owner SAVE 앵커가 유일 근거
     (gate_human_for_ref 검증) · 각 candidate 는 기존 save_paired 로 저장(무변경) · 자동저장 0."""
     from binggu_save_batch import (stage_batch_anchor, render_batch_preview,
-                                   save_candidates_batch, stale_ledger_ids, transition_targets)
+                                   save_candidates_batch, stale_ledger_ids, transition_targets,
+                                   append_extra_items, extras_without_candidates)
     from binggu_capture_persist import PersistentCaptureBuffer
     home = os.path.dirname(os.path.abspath(a.ledger))
     anchor_path = os.path.join(home, "last_preview_candidates.json")
+    # B-14: capture 가 놓친 owner 발화를 같은 목록 뒤에 붙인다(preview·confirm 양쪽 같은 순서로
+    #   넘겨야 pref 가 같다 — 다르면 앵커 불일치로 fail-closed).
+    _extras = list(getattr(a, "extra", None) or [])
+    if _extras:
+        _bad = extras_without_candidates(_extras)
+        if _bad:
+            print("BLOCK: extra_no_candidates — --extra %s 번째 발화에서 저장할 문장 0건"
+                  "(빈 입력·시크릿/PII 등 안전 게이트 제외). 원문을 확인하세요."
+                  % ",".join(str(i) for i in _bad))
+            return 1
     # ★소스 단일화: 마무리 hook 이 앵커에 심은 session_id 가 있으면 그 세션 발화로 필터
     #   (마무리 preview 와 동일 목록·idx·pref) → owner 'SAVE n' 앵커와 일치·오저장 방지.
     #   앵커 부재/구형(session_id 없음) → 전체 목록(하위호환).
@@ -1165,8 +1206,9 @@ def cmd_save_batch(a):
     buf = PersistentCaptureBuffer(home=home)
 
     def _fetch_items():
-        return (buf.render_preview(session_id=_sid) if _sid is not None
+        base = (buf.render_preview(session_id=_sid) if _sid is not None
                 else buf.render_preview()).get("items", [])
+        return append_extra_items(base, _extras)
 
     items = _fetch_items()
     if not items:
@@ -1198,6 +1240,9 @@ def cmd_save_batch(a):
         # preview + 번호축 앵커 생성(owner 'SAVE n' 발화 대조용 · 저장 0 · session_id 보존)
         stage_batch_anchor(items, path=anchor_path, session_id=_sid)
         print(render_batch_preview(items))
+        if _extras:
+            print("추가 발화가 든 목록입니다 — 저장할 때도 같은 --extra 를 같은 순서로 붙이세요:  "
+                  "%s save-batch --extra \"<원문>\" ... --confirm \"SAVE n\"" % HINT)
         return 0
     # confirm: 'SAVE 6,11,13' → 저장
     from binggupack.safety.gate_log import parse_save_indices
@@ -2453,6 +2498,8 @@ def main():
     pp.add_argument("--tentative", action="store_true")  # owner 반응 노드 수용 보류(기본은 편승 확정)
     sbp = sub.add_parser("save-batch")   # 세션 마무리 candidate 번호 배치 저장(발화별 반복 UX 제거)
     sbp.add_argument("--confirm", default=None)   # "SAVE 6,11,13" 정확형(owner SAVE 앵커 검증)
+    # B-14: capture 가 놓친 owner 발화(원문 그대로)를 같은 목록 뒤에 붙인다 — 반복 지정 · preview·confirm 같은 순서
+    sbp.add_argument("--extra", action="append", default=None)
     tp = sub.add_parser("trust"); tp.add_argument("--subtype", default=None)  # 양방향 신뢰도(read-only)
     rtp = sub.add_parser("route"); rtp.add_argument("text")  # 저장 의도 라우팅(신규/수정/결과 read-only 안내)
     sp = sub.add_parser("reminders"); sp.add_argument("--today", default=None)
