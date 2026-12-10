@@ -60,4 +60,3 @@ pass. Lists findings, applies nothing. One-shot.
 ### 형식
 
 - 각 항목 끝에 `근거:` — grep 결과·호출처 수. 확인 못 했으면 `미확인`.
-- **고치지 않는다.** 목록만.
