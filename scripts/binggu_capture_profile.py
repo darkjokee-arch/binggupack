@@ -39,14 +39,54 @@ def _group_has_marker(group, marker):
     return any(marker in (h.get("command") or "") for h in group.get("hooks", []))
 
 
-_HOOK_PATH_RE = re.compile(r'"([^"]+\.py)"')
+_HOOK_PATH_RE = re.compile(r'"([^"]+\.(?:py|js|mjs|cjs))"')
 
 
 def _hook_target_path(command):
-    """command 문자열에서 따옴표로 감싼 첫 .py 경로 추출('py "<path>"' 형식 — binggu.py _hook_command).
-    추출 실패 시 None (남의 hook 형식은 건드리지 않기 위한 보수적 파싱)."""
+    """command 문자열에서 따옴표로 감싼 첫 hook 파일 경로 추출('py "<path>"' · 'node "<path>.js"' 형식).
+    추출 실패 시 None (남의 hook 형식은 건드리지 않기 위한 보수적 파싱).
+    ★2026-12-11 .js 포함 — 강제 hook(enforce·guard)은 node 라 죽은 경로 자가치유가 .py 만 보던 구멍."""
     m = _HOOK_PATH_RE.search(command or "")
     return m.group(1) if m else None
+
+
+def _main_checkout_path(path):
+    """git 연결 작업 사본(worktree) 안 경로면 본 저장소(main checkout)의 같은 상대 경로로 바꾼다.
+
+    작업 사본은 병합 뒤 지워지므로 settings.json 에 그 경로를 박으면 지운 순간부터 매 발화
+    «Cannot find module» 이 뜬다(2026-12-07 BingguPack-wt/b14-b19 에서 setup 실행 → 같은 날 사본 정리 → 12-11 발견).
+    본 저장소에 같은 파일이 없거나(새 hook 이 가지에만 있음) 작업 사본이 아니면 원래 경로 그대로."""
+    p = Path(path)
+    for d in (p.parent, *p.parent.parents):
+        g = d / ".git"
+        if g.is_dir():
+            return path  # 본 저장소(일반 저장소) — 그대로
+        if not g.is_file():
+            continue
+        try:
+            txt = g.read_text(encoding="utf-8").strip()
+        except OSError:
+            return path
+        if not txt.startswith("gitdir:"):
+            return path
+        gitdir = Path(txt[len("gitdir:"):].strip())
+        if not gitdir.is_absolute():
+            gitdir = (d / gitdir).resolve()
+        # <main>/.git/worktrees/<이름> 꼴만 바꾼다 — 서브모듈(.git/modules/...)은 그대로
+        if gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git":
+            return path
+        cand = gitdir.parent.parent.parent / p.relative_to(d)
+        return str(cand) if cand.exists() else path
+    return path
+
+
+def _stable_command(command):
+    """command 안 hook 경로가 작업 사본 안이면 본 저장소 경로로 바꾼 command (아니면 그대로)."""
+    target = _hook_target_path(command)
+    if not target:
+        return command
+    stable = _main_checkout_path(target)
+    return command.replace(target, stable) if stable != target else command
 
 
 def _hook_entry_dead(entry, marker=HOOK_MARKER):
@@ -66,7 +106,9 @@ def register_hook(settings_path, command, events=("UserPromptSubmit", "Stop"), m
     이미 marker 가 있으면 skip — 단 그 entry 의 대상 파일이 사라진 죽은 경로면 command 를
     새 것으로 교체(자가치유)하고 "repaired:<이벤트>" 로 표기. 반환 = 새로 추가/수리된 이벤트 목록
     (신규 등록은 "<이벤트>" 그대로 — 기존 호출부 하위호환).
-    is_async=False 면 async 키 생략(sync) — save_gate 처럼 저장 전 완료 보장 필요한 hook 용(레이스 회피)."""
+    is_async=False 면 async 키 생략(sync) — save_gate 처럼 저장 전 완료 보장 필요한 hook 용(레이스 회피).
+    작업 사본(worktree)에서 불려도 hook 경로는 본 저장소 쪽으로 박는다(_stable_command)."""
+    command = _stable_command(command)
     sp = Path(settings_path)
     data = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
     if sp.exists():
