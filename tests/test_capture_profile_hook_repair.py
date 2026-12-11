@@ -15,7 +15,7 @@ for _p in (ROOT, os.path.join(ROOT, "scripts")):
         sys.path.insert(0, _p)
 
 from binggu_capture_profile import (  # noqa: E402
-    HOOK_MARKER, _hook_entry_dead, _hook_target_path,
+    HOOK_MARKER, _hook_entry_dead, _hook_target_path, _main_checkout_path,
     hook_health, hook_registered, register_hook)
 
 
@@ -45,9 +45,12 @@ def _binggu_commands(data, ev):
 def test_hook_target_path_extracts_quoted_py(tmp_path):
     f = _make_hook_py(tmp_path)
     assert _hook_target_path(_cmd_for(f)) == str(f)
-    # 따옴표 없는 형식·.py 아님·빈 문자열 → None (남의 hook 형식 오탐 0)
+    # 따옴표 없는 형식·hook 파일 아님·빈 문자열 → None (남의 hook 형식 오탐 0)
     assert _hook_target_path("python /x/binggu_capture_hook.py") is None
-    assert _hook_target_path('node "existing-hook.js"') is None
+    assert _hook_target_path("node existing-hook.js") is None
+    assert _hook_target_path('cat "notes.txt"') is None
+    # node hook(.js)도 추출 — 강제 hook 죽은 경로 자가치유(2026-12-11)
+    assert _hook_target_path('node "existing-hook.js"') == "existing-hook.js"
     assert _hook_target_path("") is None
     assert _hook_target_path(None) is None
 
@@ -157,3 +160,61 @@ def test_other_hooks_untouched_by_repair(tmp_path):
     assert data["language"] == "korean"
     h = hook_health(settings)
     assert h["events"]["UserPromptSubmit"] == "ok"  # 같은 이벤트에 타 hook 있어도 binggu 기준 ok
+
+
+# ---------- ⑤ 작업 사본(worktree) 경로는 본 저장소 경로로 박는다 (2026-12-11) ----------
+
+def _fake_main_and_worktree(tmp_path, rel="hooks/binggu_capture_hook.py", in_main=True):
+    main = tmp_path / "BingguPack"
+    (main / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+    wt = tmp_path / "BingguPack-wt" / "wt1"
+    (wt / "hooks").mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: %s\n" % (main / ".git" / "worktrees" / "wt1"), encoding="utf-8")
+    wt_file = wt / rel
+    wt_file.write_text("# wt stub\n", encoding="utf-8")
+    main_file = main / rel
+    if in_main:
+        main_file.parent.mkdir(parents=True, exist_ok=True)
+        main_file.write_text("# main stub\n", encoding="utf-8")
+    return main_file, wt_file
+
+
+def test_worktree_hook_path_registered_as_main(tmp_path):
+    main_file, wt_file = _fake_main_and_worktree(tmp_path)
+    assert _main_checkout_path(str(wt_file)) == str(main_file)
+    settings = tmp_path / "settings.json"
+    register_hook(settings, _cmd_for(wt_file))
+    data = _load(settings)
+    for ev in ("UserPromptSubmit", "Stop"):
+        assert _binggu_commands(data, ev) == [_cmd_for(main_file)]  # 작업 사본 경로 0
+
+
+def test_worktree_hook_path_kept_when_main_lacks_file(tmp_path):
+    _main_file, wt_file = _fake_main_and_worktree(tmp_path, in_main=False)
+    assert _main_checkout_path(str(wt_file)) == str(wt_file)  # 본 저장소에 없으면 그대로
+
+
+def test_main_checkout_and_plain_paths_unchanged(tmp_path):
+    main_file, _wt = _fake_main_and_worktree(tmp_path)
+    assert _main_checkout_path(str(main_file)) == str(main_file)
+    loose = tmp_path / "loose" / "hook.py"  # git 밖
+    loose.parent.mkdir()
+    loose.write_text("#\n", encoding="utf-8")
+    assert _main_checkout_path(str(loose)) == str(loose)
+
+
+def test_dead_node_hook_repaired(tmp_path):
+    marker = "user-prompt-enforce-recall"
+    old = tmp_path / "old" / "user-prompt-enforce-recall.js"
+    old.parent.mkdir()
+    old.write_text("//\n", encoding="utf-8")
+    settings = tmp_path / "settings.json"
+    register_hook(settings, 'node "%s"' % old, events=("UserPromptSubmit",), marker=marker, is_async=False)
+    old.unlink()  # 작업 사본 정리 시뮬레이션
+    new = tmp_path / "new" / "user-prompt-enforce-recall.js"
+    new.parent.mkdir()
+    new.write_text("//\n", encoding="utf-8")
+    added = register_hook(settings, 'node "%s"' % new, events=("UserPromptSubmit",), marker=marker, is_async=False)
+    assert added == ["repaired:UserPromptSubmit"]
+    cmds = [h["command"] for g in _load(settings)["hooks"]["UserPromptSubmit"] for h in g["hooks"]]
+    assert cmds == ['node "%s"' % new]

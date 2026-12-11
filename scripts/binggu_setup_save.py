@@ -429,13 +429,14 @@ def enforce_hooks_step(settings_path, apply=False, register_fn=None):
         #   실측 결과 그 예외를 받은 쪽이 이행하지 않았다 — 회상 1,454회 중 판정 109회(**7%**).
         #   도장이 랭킹(use_count)으로 이어지므로 안 찍으면 좋은 회상이 위로 못 올라온다.
         ("stop-enforce-recall-stamp", "stop-enforce-recall-stamp.js", ("Stop",)),
-        ("user-prompt-learn-outcome", "user-prompt-learn-outcome.js", ("UserPromptSubmit",)),
+        # user-prompt-learn-outcome 은 2026-07-18 폐기(no-op · verdict-instant-record 승계) — 등록하지 않는다.
+        #   목록에 남아 있던 탓에 2026-12-07 작업 사본에서 setup 이 돌며 그 사본 경로로 새로 박혔다.
         ("pre-enforce-guard", "pre-enforce-guard.js", ("PreToolUse",)),
     ]
     if not apply:
         return step("s11", INFO,
                     "강제 회상/학습/가드 hook(4) 등록 대기 — --apply 시 SYNC 등록: %s" % settings_path,
-                    "UserPromptSubmit(enforce·learn) · Stop(enforce=recall 미이행 시 재답변 강제) · PreToolUse(guard)")
+                    "UserPromptSubmit(enforce) · Stop(enforce=recall 미이행 시 재답변 강제) · PreToolUse(guard)")
     try:
         from binggu_capture_profile import register_hook
         rf = register_fn or register_hook
@@ -851,8 +852,8 @@ def _selftest():
     _eups = _ed["hooks"].get("UserPromptSubmit", [])
     _estops = _ed["hooks"].get("Stop", [])
     _epts = _ed["hooks"].get("PreToolUse", [])
-    chk("s11c enforce-recall+learn(UP)+guard(PreToolUse) 등록",
-        _ehas(_eups, "user-prompt-enforce-recall") and _ehas(_eups, "user-prompt-learn-outcome")
+    chk("s11c enforce-recall(UP)+guard(PreToolUse) 등록 · 폐기 learn-outcome 미등록",
+        _ehas(_eups, "user-prompt-enforce-recall") and not _ehas(_eups, "user-prompt-learn-outcome")
         and _ehas(_epts, "pre-enforce-guard"))
     chk("s11d stop-enforce SYNC(exit2 차단력·async 키 없음)",
         _ehas(_estops, "stop-enforce-recall") and _esync(_estops, "stop-enforce-recall"))
