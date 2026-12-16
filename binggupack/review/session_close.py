@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -285,10 +286,21 @@ def _build_outcome_candidates(home=None, today=None):
                 "note": "당일 후보 로드 실패(graceful 생략)"}
 
 
-# ---------------- 2c. 누적 미판정 회상 정리 후보 (recall_trace · 세션 무관 · read-only · owner 도장만) ----------------
+# ---------------- 2c. 이번 세션 회상 — AI 판정 요약 (recall_trace · read-only · 쓸 때 AI 도장 · owner 는 덮어쓰기만) ----------------
 
-def _build_recall_hits(home=None, ledger_path=None, now_ts=None, top_n=12, session_id=None):
-    """누적 미판정 회상 정리 후보(세션 무관) — AI 자동선별 소수(값 확정 0) + owner 도장.
+def _build_recall_hits(home=None, ledger_path=None, now_ts=None, top_n=12, session_id=None,
+                       session_trace_ids=None):
+    """이번 세션 회상 — AI 판정 요약 + owner 덮어쓰기(지난 세션 누적은 안 올린다 · v8).
+
+    ★v8(2026-12-17 owner «회상은 네가 판단하는거 아니야?» → «예전에 세션중에는 네가 더 판단하기
+    좋으니 회상은 네가 판단하라고 한적이 있는데 그때 자료 찾아보고 맞춰서 고쳐»): 정본 = 7/27
+    «헌법에서 열외로 하고 히트미스는 자동으로 찍어»·«내가 손 안보면 알아서 정리하고 찍는다는거지?»
+    + 7/29 «예전 판단 들이밀기 금지»(feedback_binggupack_save_master §9). 아래 폴백이 지난 세션
+    직접인출 12건을 «도장=사람»으로 owner 에게 올리고 있었다 — 이제 폴백은 건수만 말한다.
+    session_trace_ids(v8): 이번 세션 대화 기록에서 회상 도구 결과로 확인한 trace_id(_session_trace_ids).
+    12-01 owner 결정으로 자동주입을 끈 뒤 MCP 회상이 세션 번호를 못 받아(근사 귀속의 근거였던
+    preflight trace 가 0) 매 마무리가 폴백으로 떨어졌다 — 대화 기록으로 이번 세션을 가린다.
+    (아래 v4~v7 서술은 당시 기준 이력 · 「값 확정은 owner 도장만」은 7/27 열외로 대체됨.)
 
     ★v4(2026-07-25 owner 지적 해결): session_id 주어지면 '이번 세션 실제 회상'을 우선 표시(효용
     판정 대상 — 도움=`히트`/헛다리=`미스`). 이번 세션 회상이 없으면(구세션·session_id NULL) 아래 폴백:
@@ -318,6 +330,13 @@ def _build_recall_hits(home=None, ledger_path=None, now_ts=None, top_n=12, sessi
         session_pending = (RT.list_pending(home=home, ledger_path=lp, session_id=session_id,
                                            include_ai_stamped=True)
                            if session_id else [])
+        if session_trace_ids:
+            # v8: 세션 번호가 빈 MCP 회상도 이번 세션 대화 기록에 그 결과가 있으면 이번 세션 것.
+            #   전체 목록(ts asc)에서 거르는 것은 두 출처를 섞어도 시간 순서를 지키기 위해서다.
+            want = set(session_trace_ids) | {p["trace_id"] for p in session_pending}
+            session_pending = [p for p in RT.list_pending(home=home, ledger_path=lp,
+                                                          include_ai_stamped=True)
+                               if p["trace_id"] in want]
         if session_pending:
             # ★owner 2회 지적(7/28 "이번세션 회상이 이번세션에 사용한게 아닌데?" · 7/29 "12건 모두
             #   판단에 실제로 쓴 게 아닌데?") — 도장 대상은 **판단에 실제 인출한 회상**이다.
@@ -431,53 +450,25 @@ def _build_recall_hits(home=None, ledger_path=None, now_ts=None, top_n=12, sessi
                              "⚠저관련(rel<%.2f)은 검색 잡음일 수 있음 — 아니면 `미스 N`."
                              % (n_direct, auto_shown, n_used, n_ai - n_used, n_unstamped,
                                 dup_txt, un_txt, max(0, auto_n - auto_shown), rel_min))}
-        # 폴백(이번 세션 회상 자체가 0)은 v7 에서도 직접인출만 — 여기 목록은 **과거 세션** 누적이라
-        # "예전 판단 들이밀기 금지"(owner 2026-07-29)가 그대로 적용된다. v7 이 되살린 것은
-        # '이번 세션 자동주입'이지 과거분이 아니다.
+        # 폴백 = 이번 세션 회상 0건. ★v8(2026-12-17): 종전엔 여기서 **지난 세션** 누적 직접인출
+        #   12건을 골라 «도장=사람»으로 owner 에게 올렸다 — 7/27 «히트미스는 자동으로 찍어»·
+        #   «내가 손 안보면 알아서 정리하고 찍는다»·7/29 «예전 판단 들이밀기 금지» 와 정면으로
+        #   어긋난다. 지난 세션 회상은 그 세션이 쓸 때 판정했어야 하는 것이라 지금 누가 찍어도
+        #   짐작이다 → 목록 없이 건수만 말한다.
         _DIRECT_FB = ("mcp_recall", "mcp_why", "why_search")
-        all_pending = RT.list_pending(home=home, ledger_path=lp)
-        pending = [p for p in all_pending if p.get("kind") in _DIRECT_FB]
-        auto_total = len(all_pending) - len(pending)
-        total = len(pending)
-        if not pending:
-            return {"available": True, "count": 0, "total_pending": 0, "items": [],
-                    "note": ("누적 미판정 직접인출 회상 없음"
-                             + (" (자동주입 %d건은 노출 로그 — 판정 대상 아님)" % auto_total
-                                if auto_total else
-                                "(trace OFF 거나 회상 0 — binggu trace enable 로 켜짐)"))}
-        # AI 자동선별: 미스 후보(오래됨·미편입) 우선 — 직접인출 교집합만(kind 필드 유무 무관 안전).
-        direct_keys = {(p["trace_id"], p["node_id"]) for p in pending}
-        miss = [m for m in (RT.list_miss_candidates(now_ts, home=home, ledger_path=lp, top_n=top_n)
-                            if now_ts else [])
-                if (m["trace_id"], m["node_id"]) in direct_keys]
-        seen = {(m["trace_id"], m["node_id"]) for m in miss}
-        selected = [dict(m, flag="miss") for m in miss]
-        if len(selected) < top_n:
-            for p in reversed(pending):  # list_pending 은 ts asc → 뒤가 최신
-                k = (p["trace_id"], p["node_id"])
-                if k in seen:
-                    continue
-                seen.add(k)
-                selected.append({"trace_id": p["trace_id"], "node_id": p["node_id"],
-                                 "category": p.get("category"), "rank": p.get("rank"),
-                                 "claim": p.get("claim"), "flag": "recent"})
-                if len(selected) >= top_n:
-                    break
-        for i, s in enumerate(selected, 1):
-            s["idx"] = i
-        # 폴백 경로는 전체 누적 목록 — scope="all" 로 표시해 세션 목록과 구분(오도장 차단)
-        RT.save_review_snapshot(selected, home=home, scope="all", ts=now_ts)
-        items = [{"idx": s["idx"], "category": s.get("category"), "rank": s.get("rank"),
-                  "claim": s.get("claim"), "flag": s.get("flag"),
-                  "age_hours": s.get("age_hours")} for s in selected]
-        miss_n = sum(1 for s in selected if s.get("flag") == "miss")
-        auto_txt = (" 자동주입 %d건은 노출 로그(판정 대상 아님·목록 제외)." % auto_total
-                    if auto_total else "")
-        return {"available": True, "count": len(items), "total_pending": total, "items": items,
-                "note": ("이번 세션이 아니라 전체 누적 미판정 **직접인출** %d건 중 청소 시급분 "
-                         "%d건 선별(⚠미스 후보 %d = 오래됨·그래프 미편입 우선).%s "
-                         "도움=`히트 N`·헛다리=`미스 N`(actor=human) — 선별=조회, 도장=사람(자동 0)"
-                         % (total, len(items), miss_n, auto_txt))}
+        past = sum(1 for p in RT.list_pending(home=home, ledger_path=lp)
+                   if p.get("kind") in _DIRECT_FB)
+        if session_id:
+            # 옛 마무리 목록 번호가 남아 있으면 owner 의 `히트 N` 이 엉뚱한 회상에 찍힌다 —
+            #   이번 세션 빈 목록으로 덮어 그 번호를 무효로 한다.
+            RT.save_review_snapshot([], home=home, scope="session", session_id=session_id,
+                                    ts=now_ts)
+        return {"available": True, "count": 0, "total_pending": 0, "items": [],
+                "scope": ("session" if session_id else "unknown"), "past_pending": past,
+                "note": ("이번 세션 회상 0건 — 판정 대상 없음."
+                         + (" 지난 세션 미판정 직접인출 %d건은 올리지 않는다"
+                            "(예전 판단 들이밀기 금지 · 회상 도장은 쓸 때 AI 가)." % past
+                            if past else ""))}
     except Exception:
         return {"available": False, "count": 0, "total_pending": 0, "items": [],
                 "note": "회상 후보 로드 실패(graceful 생략)"}
@@ -621,7 +612,7 @@ def _build_governance(home=None, cwd=None, ledger_path=None):
 
 
 def build_close_summary(home=None, cwd=None, ledger_path=None, session_id=None,
-                        today=None, now_ts=None):
+                        today=None, now_ts=None, session_trace_ids=None):
     """세션 마무리 표시용 요약 빌드(저장 0 · read-only). preview + 거버넌스 묶음.
     session_id 지정 시 preview 를 그 세션 발화로 한정(세션 경계). today 파라미터는 하위호환
     유지(구 지적 후보 필터용 — §supersede: 지적 후보 섹션은 2026-07-16 owner 지시로 폐지,
@@ -632,12 +623,13 @@ def build_close_summary(home=None, cwd=None, ledger_path=None, session_id=None,
     _ = today  # 하위호환(구 시그니처 호출자 무해)
     return {
         "preview": _build_preview(home, session_id=session_id),
-        "recall_hits": _build_recall_hits(home, ledger_path, now_ts=now_ts, session_id=session_id),
+        "recall_hits": _build_recall_hits(home, ledger_path, now_ts=now_ts, session_id=session_id,
+                                          session_trace_ids=session_trace_ids),
         "l1_proposals": _build_l1_proposals(home),
         "governance": _build_governance(home, cwd, ledger_path),
         "save_action": {
             "auto_save": False,
-            "how": "저장은 사람이 직접 — preview 번호를 보고 **이 세션 채팅에** `SAVE 1,2`(여러 개 한 번) 발화 시 앵커 생성→저장. 도움된 회상은 `히트 1,2`·헛다리는 `미스 3`(H 접두 금지 — 게이트는 `히트/미스 \\d+` 만 인식). 안 하면 넘어감(강제 0). 로컬 터미널 별도 실행 안내 금지(이 세션에서 완결)·빙구팩 자동저장 0(저장 확정=사람 · T2). 효용 도장은 사람 히트/미스 + T0 그래프편입 자동관측(opt-in · 헌법 v2 · used only).",
+            "how": "저장은 사람이 직접 — preview 번호를 보고 **이 세션 채팅에** `SAVE 1,2`(여러 개 한 번) 발화 시 앵커 생성→저장. 회상 도장은 쓸 때 AI 가 찍는다(사장님 몫 아님) — AI 판정이 틀렸을 때만 `히트 N`·`미스 N` 으로 덮어쓰기(H 접두 금지 — 게이트는 `히트/미스 \\d+` 만 인식). 안 하면 넘어감(강제 0). 로컬 터미널 별도 실행 안내 금지(이 세션에서 완결)·빙구팩 자동저장 0(저장 확정=사람 · T2). 효용 도장 = AI use-time 도장(주경로 · 7/27 owner) + 사람 덮어쓰기 + T0 그래프편입 자동관측(opt-in · 헌법 v2 · used only).",
         },
     }
 
@@ -656,15 +648,15 @@ def _build_paste_block(summary):
     pv = summary.get("preview", {}) or {}
     if pv.get("available") and pv.get("count"):
         block.append("SAVE %s" % ",".join(str(i) for i in range(1, pv["count"] + 1)))
-    # 회상 판정(히트/미스)은 복붙 블록에 자동으로 넣지 않는다 — owner 가 도움/헛다리를
-    # 골라 직접 도장(전체 자동 '히트 <전체>' = usefulness 100% 편향의 기계적 근원). SAVE 만 자동.
+    # 회상 판정(히트/미스)은 복붙 블록에 넣지 않는다 — 회상 도장은 쓸 때 AI 가 찍고(7/27 owner)
+    # owner 는 틀린 것만 덮어쓴다(전체 자동 '히트 <전체>' = usefulness 100% 편향의 기계적 근원). SAVE 만.
     return block
 
 
 def render_close_md(summary):
     """세션 마무리 요약 → 사람이 읽는 마크다운(결정적 · LLM 0 · 저장 0).
-    저장 preview(candidate) + 누적 미판정 회상 정리 후보(세션 무관) + 거버넌스(적중률) + 한 줄 도장 안내."""
-    lines = ["## 세션 마무리 — 저장 preview + 회상 히트 + 거버넌스 (저장 0 · 사람이 SAVE/도장)"]
+    저장 preview(candidate) + 이번 세션 회상 AI 판정(owner 덮어쓰기) + 거버넌스(적중률) + 한 줄 안내."""
+    lines = ["## 세션 마무리 — 저장 preview + 회상 AI 판정 + 거버넌스 (저장 0 · 저장은 사람 SAVE · 회상 도장은 AI)"]
 
     # 1) 저장 후보
     pv = summary.get("preview", {}) or {}
@@ -688,17 +680,17 @@ def render_close_md(summary):
         lines.append("- ⚠️ 긴 발화 %d건 자동 제외(붙여넣기·대화 덩어리·AI 응답문 — 화자축 오염 방지). "
                      "진짜 저장하려면 그 내용에 `이거 저장해` 명시." % bv)
 
-    # 2) 누적 미판정 회상 정리 후보 (recall_trace 통합 · 세션 무관 · MF3 회상효용 축 · owner 도장)
+    # 2) 이번 세션 회상 — AI 판정 요약 (recall_trace 통합 · MF3 회상효용 축 · owner 는 덮어쓰기만 · v8)
     rh = summary.get("recall_hits", {}) or {}
     lines.append("")
     # ★제목은 실제 scope 를 따른다(2026-07-25 owner 지적): v4 session 필터가 걸렸는데도 제목이
     #   "세션 무관"이면 owner 가 "이게 이번 세션 회상 맞냐"를 알 수 없다(note 만 고치고 제목을 안 고친 결함).
     if rh.get("scope") == "session":
-        lines.append("### 2) 이번 세션 회상 — 효용 판정 "
-                     "(이 세션에서 실제 인출된 회상 · 도움=`히트 N` / 헛다리=`미스 N`)")
+        lines.append("### 2) 이번 세션 회상 — AI 판정 "
+                     "(쓸 때 AI 가 도장 · 틀렸으면 `히트 N`/`미스 N` 으로 덮어쓰기)")
     else:
-        lines.append("### 2) 누적 미판정 회상 — 정리 "
-                     "(세션 무관 · 오래됨/미편입 우선 · 도움=`히트 N` / 헛다리=`미스 N`)")
+        lines.append("### 2) 회상 — 이번 세션을 특정 못 함 "
+                     "(지난 세션 미판정은 안 올림 · 회상 도장은 쓸 때 AI 가)")
     if rh.get("available") and rh.get("count"):
         for it in rh.get("items", []):
             cat = (" [%s]" % it["category"]) if it.get("category") else ""
@@ -733,7 +725,7 @@ def render_close_md(summary):
             if pc:
                 s = " ".join(str(pc).split())
                 lines.append("    ↳ 그때 직전 AI말(추정 맥락): %s" % (s if len(s) <= 90 else s[:89] + "…"))
-        lines.append("> %s" % rh.get("note", "도움=히트 N·헛다리=미스 N — 양쪽 다 도장해야 정직·안 치면 pending 유지·자동 0"))
+        lines.append("> %s" % rh.get("note", "회상 도장은 쓸 때 AI 가 — AI 판정이 틀렸을 때만 `히트 N`/`미스 N` 으로 덮어쓰기(사람>AI)"))
     else:
         # ★2026-08-01 owner 지적: 코드는 "왜 0인지"를 note 로 내려보내는데(이번 세션 0건 /
         #   자동주입이 관련도 기준에 못 미쳐 전부 제외 등) 렌더가 그걸 버리고 "회상 0" 한 줄만
@@ -785,10 +777,11 @@ def render_close_md(summary):
     # 4) 한 줄로 도장 (간결 UX · 안 하면 넘어감 · 강제 0)
     sa = summary.get("save_action", {}) or {}
     lines.append("")
-    lines.append("### 4) 한 줄로 도장 (안 하면 넘어감 · 강제 0)")
+    lines.append("### 4) 한 줄로 저장 (안 하면 넘어감 · 강제 0)")
     lines.append("- 저장: `SAVE n` — 예 `SAVE 1,2`(여러 개 한 번) 또는 `SAVE all`")
-    lines.append("- 히트: `히트 1,2` — 도움된 회상 / 미스: `미스 3` — 헛다리·안 도움된 회상(여러 개 한 줄)")
-    lines.append("  (양쪽 다 도장해야 usefulness 정직 — 히트만 = 100% 가짜·안 치면 pending 유지)")
+    # v8(2026-12-17 owner): 회상 도장은 사장님 몫이 아니다 — AI 판정이 틀렸을 때 덮어쓰는 길만 알린다.
+    lines.append("- 회상: 쓸 때 AI 가 도장 — 사장님 몫 아님. AI 판정이 틀렸을 때만 "
+                 "`히트 1,2`(도움됐음)·`미스 3`(헛다리)로 덮어쓰기(사람>AI)")
     # 2026-07-27 owner 지시로 회상 도장만 자동 열외 — 저장은 그대로 사람 앵커.
     lines.append("- 자동저장: **0** (헌법 — 사람 앵커) · 회상 도장: **AI 자동 기입**"
                  "(actor=ai_stamp · owner 가 다르게 찍으면 덮어씀)")
@@ -803,7 +796,7 @@ def render_close_md(summary):
         lines.extend(paste)
         lines.append("```")
         lines.append("> 각 줄이 게이트에 개별 인식 — 한 번 붙여넣기로 전 종류 저장(원하는 줄만 남겨 부분 저장도 가능). "
-                     "회상 판정(히트/미스)은 자동으로 안 넣음 — §2 보고 도움=`히트 N`·헛다리=`미스 N` 직접(편향 방지). "
+                     "회상 도장은 쓸 때 AI 가 찍어 블록에 안 넣음 — AI 판정이 틀린 것만 `히트/미스 N`. "
                      "AI 제안(P)은 저장 경로 준비 중(단계2)이라 블록에서 제외.")
     else:
         lines.append("- (저장·히트 후보 없음 — 복사할 블록 0)")
@@ -828,6 +821,51 @@ def _fmt_rate(d):
     return "%.0f%% (n=%s · 시간감쇠 가중)" % (float(rate) * 100, n)
 
 
+_RECALL_TOOL_SUFFIXES = ("__recall", "__why")   # 빙구팩 MCP 회상 도구(mcp_recall · mcp_why trace 를 남긴다)
+_TRACE_ID_RE = re.compile(r"rtr-[0-9a-f]{16}")
+
+
+def _session_trace_ids(transcript_path):
+    """이번 세션 대화 기록(jsonl)에서 **빙구팩 회상 도구 결과**에 실린 trace_id 를 모은다(read-only · v8).
+
+    ★왜(2026-12-17): MCP 서버는 세션 번호를 못 받아 회상이 session_id NULL 로 쌓인다. 근사 귀속
+    (recall_trace.latest_session_id)은 직전 자동주입(preflight) trace 의 세션을 빌리는데, 12-01 owner
+    결정으로 자동주입을 끈 뒤 빌릴 곳이 사라져 12-01~12-15 MCP 회상 136건이 전부 NULL 이었다 →
+    마무리가 늘 '이번 세션 회상 0' 폴백. 대화 기록은 hook 이 받는 transcript_path 라 이번 세션이 확실하다.
+    회상 도구 결과만 본다 — 다른 도구 출력(장부 조회 등)에 찍힌 남의 trace_id 를 끌어오지 않게.
+    없음·실패 → [](종전 동작)."""
+    if not transcript_path:
+        return []
+    uses, out, seen = set(), [], set()
+    try:
+        with open(transcript_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"tool_use"' not in line and '"tool_result"' not in line:
+                    continue
+                try:
+                    content = (json.loads(line).get("message") or {}).get("content")
+                except Exception:
+                    continue
+                if not isinstance(content, list):
+                    continue
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    name = str(b.get("name") or "")
+                    if (b.get("type") == "tool_use" and "binggu" in name
+                            and name.endswith(_RECALL_TOOL_SUFFIXES)):
+                        uses.add(b.get("id"))
+                    elif b.get("type") == "tool_result" and b.get("tool_use_id") in uses:
+                        for t in _TRACE_ID_RE.findall(json.dumps(b.get("content"),
+                                                                 ensure_ascii=False)):
+                            if t not in seen:
+                                seen.add(t)
+                                out.append(t)
+    except Exception:
+        return []
+    return out
+
+
 # ---------------- 5. 통합 진입점 (감지 → 요약 → 렌더, 저장 0) ----------------
 
 def process(signal, home=None, cwd=None, ledger_path=None):
@@ -837,9 +875,11 @@ def process(signal, home=None, cwd=None, ledger_path=None):
     if not det["is_close"]:
         return {**det, "summary": None, "rendered": None}
     sid = signal.get("session_id") if isinstance(signal, dict) else None
+    tids = _session_trace_ids(signal.get("transcript_path")) if isinstance(signal, dict) else []
     import time
     now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # hook 운영 진입점 — 미스 후보 나이 판정용
-    summary = build_close_summary(home, cwd, ledger_path, session_id=sid, now_ts=now_ts)
+    summary = build_close_summary(home, cwd, ledger_path, session_id=sid, now_ts=now_ts,
+                                  session_trace_ids=tids)
     return {**det, "summary": summary, "rendered": render_close_md(summary)}
 
 
@@ -1066,24 +1106,28 @@ def _selftest():
             lcon.close()
             recalled = [{"node_id": "node:CONV:h1", "semantic_subtype": "교훈",
                          "rank_score": 0.9, "relevance": 0.8}]
-            RT.record_trace("배포 점검", "why_search", recalled, "2026-06-27T00:00:00Z", home=str(home_rh))
-            rh = _build_recall_hits(home=str(home_rh), ledger_path=str(led_rh))
+            r20 = RT.record_trace("배포 점검", "why_search", recalled, "2026-06-27T00:00:00Z",
+                                  home=str(home_rh))
+            # v8: 이번 세션 회상(대화 기록으로 가린 trace_id)만 판정 목록에 오른다
+            rh = _build_recall_hits(home=str(home_rh), ledger_path=str(led_rh),
+                                    session_trace_ids=[r20["trace_id"]])
             check(rh["available"] and rh["count"] == 1
                   and rh["items"][0]["claim"] == "배포 전 live endpoint 확인"
                   and rh["items"][0]["idx"] == 1,
                   "T20 회상 히트 후보 빌드(recall_trace list_pending 통합·claim join·idx)")
             check((home_rh / "recall_trace_review.json").exists(),
                   "T20b review snapshot 저장(H N → trace/node 고정 · mark N-shift 안전)")
-            s_rh = build_close_summary(home=str(home_rh), ledger_path=str(led_rh))
+            s_rh = build_close_summary(home=str(home_rh), ledger_path=str(led_rh),
+                                       session_trace_ids=[r20["trace_id"]])
             md_rh = render_close_md(s_rh)
-            # 복붙 블록엔 SAVE 만(자동 '히트 <전체>' 제거 = 편향 근원 차단) · §2·§4 는 히트/미스 양자 유도
+            # 복붙 블록엔 SAVE 만(자동 '히트 <전체>' 제거 = 편향 근원 차단) · §2·§4 는 AI 판정 + 덮어쓰기 안내
             paste_rh = _build_paste_block(s_rh)
-            check("누적 미판정 회상" in md_rh and "- 1. " in md_rh
+            check("이번 세션 회상" in md_rh and "- 1. " in md_rh
                   and "미스 N" in md_rh and "미스 3" in md_rh and "SAVE 1,2" in md_rh
                   and "### 5) 한 번에 저장" in md_rh
                   and "자동저장: **0**" in md_rh
                   and all(not ln.startswith("히트") for ln in paste_rh),
-                  "T21 render: 회상 판정 히트/미스 양자 유도 + 복붙 SAVE only(자동 전체히트 제거) + 자동 0")
+                  "T21 render: 이번 세션 회상 AI 판정·덮어쓰기 안내 + 복붙 SAVE only(자동 전체히트 제거) + 자동 0")
             rh0 = _build_recall_hits(home=str(tmp / ".binggupack_rh0"))
             check(rh0["count"] == 0,
                   "T21b trace 부재 home → 히트 후보 0(graceful · 운영홈 미접촉)")
@@ -1098,8 +1142,9 @@ def _selftest():
             rh_now = _build_recall_hits(home=str(home_sc), session_id="SC_NOW")
             rh_fb = _build_recall_hits(home=str(home_sc))
             check(rh_now.get("scope") == "session" and rh_now["count"] == 1
-                  and rh_fb.get("scope") != "session" and rh_fb["total_pending"] == 2,
-                  "T21c(v4) session_id → 이번 세션 회상 우선(scope=session·1건) · 폴백=누적(2건)")
+                  and rh_fb.get("scope") != "session" and rh_fb["count"] == 0
+                  and rh_fb.get("past_pending") == 2,
+                  "T21c(v4/v8) session_id → 이번 세션 회상(scope=session·1건) · 폴백=목록 0·지난 세션 2건은 건수만")
             # T21d(2026-07-25 owner 지적 회귀방지): 제목이 실제 scope 를 따라야 한다.
             #   note 만 '이번 세션'이고 제목이 '세션 무관'이면 owner 가 무엇을 판정하는지 알 수 없다.
             t_now = [ln for ln in render_close_md({"recall_hits": rh_now}).splitlines()
@@ -1107,8 +1152,8 @@ def _selftest():
             t_fb = [ln for ln in render_close_md({"recall_hits": rh_fb}).splitlines()
                     if ln.startswith("### 2)")]
             check(bool(t_now) and "이번 세션 회상" in t_now[0]
-                  and bool(t_fb) and "누적 미판정" in t_fb[0],
-                  "T21d 제목이 scope 를 따름(session=이번 세션 회상 / 폴백=누적 미판정)")
+                  and bool(t_fb) and "지난 세션 미판정은 안 올림" in t_fb[0],
+                  "T21d 제목이 scope 를 따름(session=이번 세션 회상 / 세션 모름=지난 세션 안 올림)")
             # T21e(v5 2026-07-29 owner 지적 3건): dedup·직접인출 무컷·rel 마커
             home_v5 = tmp / ".binggupack_v5"
             RT.set_trace_flag(True, home=str(home_v5))
@@ -1190,6 +1235,44 @@ def _selftest():
                   and rh6b["items"][0]["source"] == "자동주입"
                   and rh6b.get("direct_count") == 0 and rh6b.get("auto_shown") == 1,
                   "T21f(v7) 직접인출 0 이어도 이번 세션 자동주입은 판정 대상")
+            # ── T21g(v8 2026-12-17 owner «회상은 네가 판단하는거 아니야?»): ──
+            #   ① 세션 번호가 빈 MCP 회상도 대화 기록의 회상 도구 결과로 이번 세션에 묶인다
+            #   ② 다른 도구 출력에 찍힌 남의 trace_id 는 끌어오지 않는다
+            #   ③ 이번 세션 회상이 0이면 지난 세션 누적을 owner 도장 목록으로 올리지 않는다
+            home_v8 = tmp / ".binggupack_v8"
+            RT.set_trace_flag(True, home=str(home_v8))
+            r8 = RT.record_trace("q8", "mcp_recall", [{"node_id": "node:CONV:v8a"}],
+                                 "2026-12-17T01:00:00Z", home=str(home_v8))   # session_id NULL
+            r8x = RT.record_trace("q8x", "mcp_recall", [{"node_id": "node:CONV:v8b"}],
+                                  "2026-12-16T01:00:00Z", home=str(home_v8))  # 지난 세션
+            tp8 = tmp / "transcript_v8.jsonl"
+            tp8.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in (
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "tu1", "name": "mcp__openbinggu-local__recall"}]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "tu1",
+                     "content": [{"type": "text", "text": "trace_id %s" % r8["trace_id"]}]}]}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "tu2", "name": "Bash"}]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "tu2",
+                     "content": "장부 조회 %s" % r8x["trace_id"]}]}},
+            )) + "\n", encoding="utf-8")
+            tids8 = _session_trace_ids(str(tp8))
+            check(tids8 == [r8["trace_id"]],
+                  "T21g 대화 기록의 회상 도구 결과 trace_id 만 모음(Bash 출력의 남의 trace_id 제외)")
+            rh8 = _build_recall_hits(home=str(home_v8), session_id="V8", session_trace_ids=tids8)
+            check(rh8.get("scope") == "session" and rh8["count"] == 1
+                  and rh8["items"][0]["source"] == "직접인출",
+                  "T21g 세션 번호 빈 MCP 회상 → 대화 기록으로 이번 세션 판정 목록에 오름")
+            rh8f = _build_recall_hits(home=str(home_v8), session_id="V8_EMPTY")
+            md8f = render_close_md({"recall_hits": rh8f})
+            check(rh8f["count"] == 0 and rh8f.get("past_pending") == 2
+                  and "- 1. " not in md8f and "올리지 않는다" in md8f,
+                  "T21g 이번 세션 회상 0 → 지난 세션 2건은 목록 없이 건수만(owner 도장 요청 0)")
+            check(_session_trace_ids(None) == []
+                  and _session_trace_ids(str(tmp / "no_such_transcript.jsonl")) == [],
+                  "T21g 대화 기록 없음/부재 → [](종전 동작)")
         except Exception as e:
             rh_ok = False
             check(rh_ok, "T20~T21 회상 히트 통합 예외: %s" % type(e).__name__)
