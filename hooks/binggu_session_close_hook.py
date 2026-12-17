@@ -71,7 +71,9 @@ def main():
     try:
         from binggupack.review.session_close import process
         sid = data.get("session_id")
-        out = process({"utterance": prompt, "session_id": sid}, cwd=data.get("cwd"))
+        # transcript_path(v8 2026-12-17): MCP 회상은 세션 번호가 비어 쌓여 대화 기록으로 이번 세션을 가린다.
+        out = process({"utterance": prompt, "session_id": sid,
+                       "transcript_path": data.get("transcript_path")}, cwd=data.get("cwd"))
         if out.get("is_close") and out.get("rendered"):
             # ★소스 단일화: 마무리 preview 목록(session_id 필터)을 그대로 저장 앵커로 stage.
             #   owner 'SAVE n' 대조 기준을 '눈에 본 preview'로 통일(앵커가 딴 목록이면 오저장 —
@@ -115,12 +117,16 @@ def main():
             #   UserPromptSubmit 의 systemMessage 를 owner 화면에 표시하지 않는다(additionalContext 는
             #   Claude 에 정상 주입 실측). 따라서 확실한 경로 = additionalContext + Claude 렌더 —
             #   hook 이 Claude 에게 "이 표를 owner 응답에 전문 렌더하라"고 명시 지시한다(Claude 가
-            #   놓쳐도 방어). systemMessage 는 작동하는 환경/버전 대비 병행 유지. 저장/도장은 사람만(G4 불변).
+            #   놓쳐도 방어). systemMessage 는 작동하는 환경/버전 대비 병행 유지. 저장은 사람만(G4 불변) ·
+            #   회상 도장은 AI(2026-07-27 owner «히트미스는 자동으로 찍어» · v8 2026-12-17 문구 정정).
             claude_directive = (
                 "[Claude 필수 — 세션 마무리 preview 렌더] 아래 저장/회상 후보 표(번호+원문)를 "
                 "**네 응답에 그대로 옮겨** 사장님이 보게 하라. 이 additionalContext 는 너에게만 보이고 "
                 "사장님 화면엔 안 뜬다(이 환경 systemMessage 미표시). '위 preview 참조'·'hook 에 있음'·"
-                "요약 금지 — 저장 후보·회상 후보 전문 렌더 필수. 저장/도장(SAVE/히트/미스)은 사장님만.\n\n"
+                "요약 금지 — 저장 후보·회상 판정 전문 렌더 필수. 저장(SAVE)은 사장님만. 회상 도장은 네 몫이다"
+                "(2026-07-27 owner «히트미스는 자동으로 찍어» · 7/29 «예전 판단 들이밀기 금지») — 쓸 때 "
+                "trace_stamp 로 찍고, 이번 세션 회상에 `미판정` 이 남았으면 표를 옮기기 전에 찍는다. "
+                "사장님께 히트/미스를 요청하지 말고 'AI 판정이 틀렸으면 덮어쓸 수 있다'만 알린다.\n\n"
                 "────────────────\n\n")
             payload = json.dumps({
                 "systemMessage": block,
