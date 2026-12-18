@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,6 +79,14 @@ def ensure_token():
     return tok
 
 
+def _drain(stream):
+    """자식 출력을 끝까지 읽어 버린다 — PIPE 로 받아 두고 안 읽으면 관(Windows 기본 약 4KB)이
+    차는 순간 자식의 로그 쓰기가 막힌다. cloudflared 는 그때 프로세스만 살아 있고 터널은 끊긴다."""
+    with suppress(Exception):
+        for _ in stream:
+            pass
+
+
 def main():
     cf = find_cloudflared()
     if not cf:
@@ -100,10 +109,13 @@ def main():
     if named:
         tname, host = named
         # named tunnel run — ~/.cloudflared/config.yml(tunnel+ingress) 사용. 주소 고정(mcp.<도메인>).
+        # 출력은 버린다 — 주소가 고정이라 읽을 것이 없다. PIPE 로 받고 안 읽으면 관이 차서 cloudflared 가
+        # 로그 쓰기에 멈춘다(2026-12-16 실측: 프로세스는 살아 있는데 연결 0 · 바깥 530/1033 · 이틀 넘게 그대로).
+        # 파일로도 받지 않는다 — 요청 오류 줄에는 요청 주소(경로 토큰 포함)가 찍힐 수 있다(로그에 토큰 0 유지).
         proc = subprocess.Popen(
             [cf, "tunnel", "run", tname],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=CREATE_NO_WINDOW, text=True, encoding="utf-8", errors="replace",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
         )
         url = "https://" + host   # 고정 — stdout 파싱 불필요
         with open(URLFILE, "w", encoding="ascii") as f:
@@ -136,6 +148,8 @@ def main():
         if not url:
             log("[error] tunnel url not found")
             sys.exit(1)
+        # 주소를 찾은 뒤에도 출력을 계속 비운다 — 여기서 읽기를 멈추면 named 모드와 같은 정지가 난다.
+        threading.Thread(target=_drain, args=(proc.stdout,), daemon=True).start()
 
     # 3) 상주 — cloudflared 가 죽으면 종료(스케줄러가 재기동)
     proc.wait()

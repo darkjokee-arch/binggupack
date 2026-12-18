@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed — 웹 MCP 터널이 프로세스만 살아 있고 끊기던 것 (2026-12-18)
+`scripts/start_binggu_web.py` named 모드가 cloudflared 출력을 `stdout=PIPE` 로 받고 읽지 않았다. 관(Windows 기본 약 4KB)이 차면 cloudflared 의 로그 쓰기가 막혀, 프로세스는 살아 있는데 터널 연결은 0 이 된다(2026-12-16 10:31 기동 → 10:49 끊김 · 바깥 530/1033 · 진단 창구에서 로그 쓰기에 멈춘 것 확인).
+- named 모드: 출력을 버린다(주소 고정이라 읽을 것이 없다 · 파일로 받지 않음 — 요청 오류 줄에 경로 토큰이 든 주소가 찍힐 수 있다).
+- quick 모드: 주소를 찾은 뒤에도 출력을 계속 비운다(같은 정지 예방).
+- 회귀: `tests/test_start_binggu_web_pipe.py` 2건.
+
 ### Fixed — 마무리 저장에 capture 밖 발화를 같은 목록으로 합친다 (B-14, 2026-12-07)
 2026-08-30 마무리에서 사장님이 고른 두 발화가 capture 선별에서 빠져 save-batch 목록에 없었다. pair 로 저장하려 했으나 앵커는 한 칸이라 마무리 preview 가 pair 미리보기를 덮었고, '세이브 n' 은 마무리 목록 번호로 기록돼 pair 는 세 번 다 `BLOCK: G4_no_auto`(사유 없음). 08-16 에도 같은 자리에서 막혔다.
 - `binggu save-batch --extra "<원문>"`(반복 지정): 놓친 owner 발화를 마무리 목록 뒤에 번호를 이어 붙여 한 목록·한 앵커로 preview → 사장님 SAVE n → 같은 `--extra` 로 `--confirm`. 표에는 `[추가 · capture 밖]` 표시(앵커 hash 는 원문만). 저장할 문장 0건인 추가분은 preview 에서 `extra_no_candidates` 로 막는다.
